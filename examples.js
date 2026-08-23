@@ -629,7 +629,8 @@ window.PLAN_EXAMPLES = [
       "type": "hash_join",
       "table": "sessions",
       "alias": "s",
-      "join": "inner"
+      "join": "inner",
+      "build_node": 4
      }
     },
     {
@@ -651,7 +652,8 @@ window.PLAN_EXAMPLES = [
       "type": "hash_join",
       "table": "events",
       "alias": "e",
-      "join": "inner"
+      "join": "inner",
+      "build_node": 1
      }
     },
     {
@@ -673,7 +675,8 @@ window.PLAN_EXAMPLES = [
       "type": "hash_join",
       "table": "sessions",
       "alias": "s",
-      "join": "inner"
+      "join": "inner",
+      "build_node": 54
      }
     }
    ]

@@ -453,9 +453,30 @@ const SIDE_TYPES = new Set(["list_subquery", "scalar_subquery"]);
  *  Turn one level of EQP children into a dataflow element.
  * ================================================================ */
 function buildFlow(nodeList, resultColumns) {
+  // A hash join reads its own table and probes a hash table that some other
+  // node filled; op.build_node names that node. The build node is drawn as
+  // the join's build input, so it must not also appear as its own step in
+  // the join order. Pair them up before binning anything.
+  const byId = new Map(nodeList.map(n => [n.id, n]));
+  const buildInput = new Map();   // hash join node id -> node that fills its hash
+  const isBuildInput = new Set(); // node ids drawn as some join's build input
+  for (const n of nodeList) {
+    if (n.op.type !== "hash_join") continue;
+    const b = byId.get(n.op.build_node);
+    if (!b || b === n || isBuildInput.has(b.id)) continue;
+    buildInput.set(n.id, b);
+    isBuildInput.add(b.id);
+  }
+  // Two hash joins naming each other would leave nothing to drive the loop.
+  for (const [id, b] of [...buildInput]) {
+    const other = buildInput.get(b.id);
+    if (other && other.id === id) { buildInput.delete(id); isBuildInput.delete(b.id); }
+  }
+
   const access = [], stages = [], sides = [], hashBuilds = [];
   let compound = null;
   for (const n of nodeList) {
+    if (isBuildInput.has(n.id)) continue;
     const t = n.op.type;
     if (t === "compound") compound = n;
     else if (t === "hash_build") hashBuilds.push(n);
@@ -465,59 +486,56 @@ function buildFlow(nodeList, resultColumns) {
     else access.push(n); // unknown types participate as sources
   }
 
+  /* The rows that fill one hash join's hash table. */
+  const buildSideEl = (b) =>
+    b.op.type === "hash_build"
+      ? panelEl("MATERIALIZE · HASH BUILD INPUT", "mat", buildFlow(b.children, null))
+      : b.op.type === "hash_join" ? hashJoinEl(b, false) : accessCard(b);
+
+  /* One hash join: its table's rows probe a hash filled by its build node. */
+  const hashJoinEl = (hj, drivesLoop) => {
+    const probe = accessCard(hj);
+    if (drivesLoop) probe.card.badges.unshift(["DRIVES THE LOOP", "var(--teal)"]);
+    const b = buildInput.get(hj.id);
+    if (!b) {
+      // Older plans carry no build_node. Say so rather than guess a side.
+      probe.card.subs.push("build side not named in this plan");
+      return probe;
+    }
+    return el(
+      { kind: "hash_join", title: "probe + match", subs: [], badges: joinBadges(hj.op), planNode: hj },
+      [probe, buildSideEl(b)],
+      [{ label: "probes per row" }, { label: "builds the hash", dashed: true }]
+    );
+  };
+
   let base = null;
   if (compound) {
     base = compoundEl(compound);
   } else if (access.length) {
-    // A HASH JOIN node is the join's build side: its table's rows go into an
-    // in-memory hash table (fed by a MATERIALIZE node when the input needs a
-    // subplan), and the driving side probes it per row. It can appear before
-    // the driving table in EQP order, so buffer until the base is known.
-    const pendingHash = [];
-    const applyHash = (hj) => {
-      const hashCard = accessCard(hj);
-      hashCard.card.subs.push("in-memory hash of its rows");
-      const buildIdx = hashBuilds.findIndex(h => h.op.table === hj.op.table && h.op.alias === hj.op.alias);
-      if (buildIdx >= 0) {
-        const buildNode = hashBuilds.splice(buildIdx, 1)[0];
-        const p = panelEl("MATERIALIZE · HASH BUILD INPUT", "mat", buildFlow(buildNode.children, null));
-        hashCard.inputs.push(p);
-        hashCard.inEdges.push({ label: "build input (once)", dashed: true });
-      }
-      base = el(
-        { kind: "hash_join", title: "probe + match", subs: [], badges: joinBadges(hj.op), planNode: hj },
-        [base, hashCard],
-        [{ label: "probe per row" }, { label: "hash lookup" }]
-      );
-    };
     for (const node of access) {
-      if (node.op.type === "hash_join") {
-        if (base) applyHash(node); else pendingHash.push(node);
-        continue;
-      }
-      const right = accessCard(node);
+      const drives = !base && access.length > 1;
+      const isHash = node.op.type === "hash_join";
+      const right = isHash ? hashJoinEl(node, drives) : accessCard(node);
       if (!base) {
         base = right;
-        if (base.card && access.length > 1) base.card.badges.unshift(["DRIVES THE LOOP", "var(--teal)"]);
-        while (pendingHash.length) applyHash(pendingHash.shift());
+        if (!isHash && drives && base.card) base.card.badges.unshift(["DRIVES THE LOOP", "var(--teal)"]);
         continue;
       }
       const rop = node.op;
       let title = "nested loop";
-      if (rop.join === "semi") title = "semi join";
-      else if (rop.join === "anti") title = "anti join";
-      else if (rop.join === "left" || rop.join === "full") title = "outer nested loop";
+      // A hash join element already shows its own join type and plan node, so
+      // the loop feeding it stays a plain nested loop.
+      if (!isHash) {
+        if (rop.join === "semi") title = "semi join";
+        else if (rop.join === "anti") title = "anti join";
+        else if (rop.join === "left" || rop.join === "full") title = "outer nested loop";
+      }
       base = el(
-        { kind: "join", title, subs: [], badges: joinBadges(rop), planNode: node },
+        { kind: "join", title, subs: [], badges: isHash ? [] : joinBadges(rop), planNode: isHash ? null : node },
         [base, right],
         [{ label: "outer rows" }, { label: "per outer row ↻" }]
       );
-    }
-    // Defensive: a plan that is nothing but hash-join nodes.
-    while (pendingHash.length) {
-      const hj = pendingHash.shift();
-      if (base) applyHash(hj);
-      else base = accessCard(hj);
     }
   } else {
     base = el({ kind: "constant", title: "no row source", subs: [], badges: [] });
